@@ -1,0 +1,23 @@
+[package]
+name = "spaudio"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.100"
+license = "GPL-3.0-only"
+description = "Native audio and HTTP engine for spotify.lua"
+
+[lib]
+name = "spaudio"
+# rlib is needed by the host integration tests; the cdylib is the shipped artifact.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jni = { version = "0.21.1", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+# catch_unwind is part of the FFI contract, so panics must unwind.
+panic = "unwind"
+strip = "debuginfo"
