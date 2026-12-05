@@ -6,6 +6,7 @@ const TAG: &str = "spaudio";
 mod platform {
     use std::ffi::{c_char, c_int, CString};
 
+    pub const ANDROID_LOG_INFO: c_int = 4;
     pub const ANDROID_LOG_ERROR: c_int = 6;
     pub const ANDROID_LOG_WARN: c_int = 5;
 
@@ -29,6 +30,14 @@ fn clean(message: &str) -> &str {
         Some(index) => &message[..index],
         None => message,
     }
+}
+
+pub fn info(message: &str) {
+    let message = clean(message);
+    #[cfg(target_os = "android")]
+    platform::write(platform::ANDROID_LOG_INFO, TAG, message);
+    #[cfg(not(target_os = "android"))]
+    eprintln!("[{TAG}] {message}");
 }
 
 pub fn error(message: &str) {

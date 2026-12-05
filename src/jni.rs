@@ -27,9 +27,7 @@ pub fn get_vm() -> Option<&'static JavaVM> {
 fn resolve_vm() -> Option<JavaVM> {
     #[cfg(target_os = "android")]
     {
-        vm_from_samp()
-            .or_else(vm_from_multisa)
-            .or_else(vm_from_al_loader)
+        platform::resolve_vm()
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -40,22 +38,143 @@ fn resolve_vm() -> Option<JavaVM> {
 #[cfg(target_os = "android")]
 mod platform {
     use super::*;
-    use std::ffi::{c_char, c_int, c_void};
+    use crate::log;
+    use std::ffi::{c_char, c_int, c_void, CStr, CString};
 
     const RTLD_NOW: c_int = 2;
     const RTLD_NOLOAD: c_int = 4;
     const RTLD_DEFAULT: *mut c_void = std::ptr::null_mut();
+    const JNI_OK: c_int = 0;
 
     #[link(name = "dl")]
     extern "C" {
         fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
+        fn dlerror() -> *const c_char;
+    }
+
+    extern "C" {
+        fn __system_property_get(name: *const c_char, value: *mut c_char) -> c_int;
     }
 
     type GetJniEnvFn = unsafe extern "C" fn() -> *mut ::jni::sys::JNIEnv;
+    type GetJavaVmFn = unsafe extern "C" fn() -> *mut ::jni::sys::JavaVM;
+    type GetCreatedJavaVmsFn =
+        unsafe extern "C" fn(*mut *mut ::jni::sys::JavaVM, i32, *mut i32) -> i32;
+    type VmResolver = fn() -> Result<JavaVM, String>;
 
-    pub fn vm_from_samp() -> Option<JavaVM> {
-        unsafe { vm_from_global(c"libSAMP.so", c"javaVM") }
+    static FAILURES_REPORTED: OnceLock<()> = OnceLock::new();
+    static SUCCESS_REPORTED: OnceLock<()> = OnceLock::new();
+    static MISSING_REPORTED: OnceLock<()> = OnceLock::new();
+
+    pub(super) fn resolve_vm() -> Option<JavaVM> {
+        let candidates: [(&str, VmResolver); 5] = [
+            ("libSAMP.so:javaVM", vm_from_samp),
+            ("libGTASA.so:GetJavaVM", vm_from_gtasa),
+            ("libMultiSA.so:g_VM", vm_from_multisa),
+            ("AL_LuaGetJNIEnv", vm_from_al_loader),
+            (
+                "libnativehelper.so:JNI_GetCreatedJavaVMs",
+                vm_from_nativehelper,
+            ),
+        ];
+
+        let mut failures = Vec::new();
+        for (name, candidate) in candidates {
+            match candidate() {
+                Ok(vm) => {
+                    report_failures(&failures);
+                    report_success(name, !failures.is_empty());
+                    return Some(vm);
+                }
+                Err(reason) => failures.push(format!("{name}: {reason}")),
+            }
+        }
+
+        report_failures(&failures);
+        if MISSING_REPORTED.set(()).is_ok() {
+            log::error(&format!(
+                "vm: no JavaVM found ({}, {}); HTTP and audio calls return -3 (see the lines above)",
+                android_version(),
+                bitness()
+            ));
+        }
+        None
+    }
+
+    fn report_failures(failures: &[String]) {
+        if failures.is_empty() || FAILURES_REPORTED.set(()).is_err() {
+            return;
+        }
+        for failure in failures {
+            log::warn(&format!("vm: {failure}"));
+        }
+    }
+
+    fn report_success(method: &str, fallback: bool) {
+        if SUCCESS_REPORTED.set(()).is_err() {
+            return;
+        }
+        let message = format!(
+            "vm: resolved via {method} ({}, {})",
+            android_version(),
+            bitness()
+        );
+        if fallback {
+            log::warn(&message);
+        } else {
+            log::info(&message);
+        }
+    }
+
+    fn bitness() -> String {
+        format!("{}-bit", std::mem::size_of::<usize>() * 8)
+    }
+
+    fn android_version() -> String {
+        let mut value = [0 as c_char; 92];
+        let length =
+            unsafe { __system_property_get(c"ro.build.version.sdk".as_ptr(), value.as_mut_ptr()) };
+        if length <= 0 {
+            return "Android API unknown".to_owned();
+        }
+        let level = unsafe { CStr::from_ptr(value.as_ptr()) }.to_string_lossy();
+        if level.is_empty() {
+            "Android API unknown".to_owned()
+        } else {
+            format!("Android API {level}")
+        }
+    }
+
+    fn vm_from_samp() -> Result<JavaVM, String> {
+        vm_from_any(&[c"libSAMP.so", c"libsamp.so"], c"javaVM")
+    }
+
+    /// Uses the getter exported by the game library.
+    ///
+    /// `libGTASA.so` receives the `JavaVM*` in its own `JNI_OnLoad` and keeps
+    /// it in a global; `GetJavaVM` returns that pointer. The game library is
+    /// loaded by the JVM for every process, so this path does not depend on
+    /// the client library or on `libnativehelper` being initialized.
+    fn vm_from_gtasa() -> Result<JavaVM, String> {
+        unsafe {
+            let library = loaded_library(c"libGTASA.so")?;
+            let symbol = dlsym(library, c"GetJavaVM".as_ptr());
+            if symbol.is_null() {
+                let error = dl_error();
+                dlclose(library);
+                return Err(format!("libGTASA.so: GetJavaVM is not exported ({error})"));
+            }
+
+            let get_vm: GetJavaVmFn = std::mem::transmute(symbol);
+            let raw = get_vm();
+            dlclose(library);
+            if raw.is_null() {
+                return Err("libGTASA.so: GetJavaVM returned null".to_owned());
+            }
+            JavaVM::from_raw(raw).map_err(|error| format!("libGTASA.so: invalid JavaVM ({error})"))
+        }
     }
 
     /// Finds the VM through the 64-bit SA-MP Mobile client.
@@ -63,55 +182,187 @@ mod platform {
     /// The 32-bit client keeps the pointer in `libSAMP.so`'s `javaVM`; the
     /// 64-bit client (`libMultiSA.so`) uses the name `g_VM` for the same
     /// `JavaVM*` that its `JNI_OnLoad` stores.
-    pub fn vm_from_multisa() -> Option<JavaVM> {
-        unsafe { vm_from_global(c"libMultiSA.so", c"g_VM") }
+    fn vm_from_multisa() -> Result<JavaVM, String> {
+        vm_from_any(&[c"libMultiSA.so", c"libmultisa.so"], c"g_VM")
     }
 
-    unsafe fn vm_from_global(
-        library_name: &std::ffi::CStr,
-        symbol_name: &std::ffi::CStr,
-    ) -> Option<JavaVM> {
+    fn vm_from_any(library_names: &[&CStr], symbol_name: &CStr) -> Result<JavaVM, String> {
+        let mut reasons = Vec::new();
+        for library_name in library_names {
+            match unsafe { vm_from_global(library_name, symbol_name) } {
+                Ok(vm) => return Ok(vm),
+                Err(reason) => reasons.push(reason),
+            }
+        }
+        Err(reasons.join("; "))
+    }
+
+    /// Returns a handle to an already-loaded library without loading a second
+    /// copy.
+    ///
+    /// `JNI_OnLoad` is only called by `System.loadLibrary`, never by `dlopen`,
+    /// so a freshly loaded copy cannot provide a `JavaVM`. The old fallback
+    /// loaded one anyway, which only added a second copy to the process.
+    unsafe fn loaded_library(library_name: &CStr) -> Result<*mut c_void, String> {
         let mut library = dlopen(library_name.as_ptr(), RTLD_NOW | RTLD_NOLOAD);
         if library.is_null() {
-            library = dlopen(library_name.as_ptr(), RTLD_NOW);
-        }
-        if library.is_null() {
-            return None;
-        }
-
-        let slot = dlsym(library, symbol_name.as_ptr()).cast::<*mut ::jni::sys::JavaVM>();
-        if slot.is_null() || (*slot).is_null() {
-            return None;
-        }
-        JavaVM::from_raw(*slot).ok()
-    }
-
-    pub fn vm_from_al_loader() -> Option<JavaVM> {
-        unsafe {
-            let mut symbol = dlsym(RTLD_DEFAULT, c"AL_LuaGetJNIEnv".as_ptr());
-            if symbol.is_null() {
-                let library = dlopen(c"liballoader.so".as_ptr(), RTLD_NOW | RTLD_NOLOAD);
-                if !library.is_null() {
-                    symbol = dlsym(library, c"AL_LuaGetJNIEnv".as_ptr());
+            let error = dl_error();
+            let mapped = mapped_path(library_name);
+            if let Some(path) = mapped.as_deref().filter(|path| !path.contains('!')) {
+                if let Ok(path) = CString::new(path) {
+                    library = dlopen(path.as_ptr(), RTLD_NOW | RTLD_NOLOAD);
                 }
             }
+            if library.is_null() {
+                return Err(match mapped {
+                    Some(path) => format!(
+                        "{} is not visible to dlopen ({error}); mapped as {path}",
+                        library_name.to_string_lossy()
+                    ),
+                    None => format!("{} is not loaded ({error})", library_name.to_string_lossy()),
+                });
+            }
+        }
+        Ok(library)
+    }
+
+    unsafe fn vm_from_global(library_name: &CStr, symbol_name: &CStr) -> Result<JavaVM, String> {
+        let library = loaded_library(library_name)?;
+        let slot = dlsym(library, symbol_name.as_ptr()).cast::<*mut ::jni::sys::JavaVM>();
+        if slot.is_null() {
+            let error = dl_error();
+            dlclose(library);
+            return Err(format!(
+                "{}: {} is not exported ({error})",
+                library_name.to_string_lossy(),
+                symbol_name.to_string_lossy()
+            ));
+        }
+        let raw = *slot;
+        if raw.is_null() {
+            dlclose(library);
+            return Err(format!(
+                "{}: {} is null (JNI_OnLoad was not called)",
+                library_name.to_string_lossy(),
+                symbol_name.to_string_lossy()
+            ));
+        }
+        let vm = JavaVM::from_raw(raw).map_err(|error| {
+            format!(
+                "{}: invalid JavaVM ({error})",
+                library_name.to_string_lossy()
+            )
+        });
+        dlclose(library);
+        vm
+    }
+
+    fn mapped_path(library_name: &CStr) -> Option<String> {
+        let name = library_name.to_str().ok()?;
+        let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+        for line in maps.lines() {
+            let Some(path) = line.split_whitespace().last() else {
+                continue;
+            };
+            let path = path.strip_suffix(" (deleted)").unwrap_or(path);
+            if path.rsplit('/').next() == Some(name) {
+                return Some(path.to_owned());
+            }
+        }
+        None
+    }
+
+    fn dl_error() -> String {
+        let error = unsafe { dlerror() };
+        if error.is_null() {
+            "unknown dlopen error".to_owned()
+        } else {
+            unsafe { CStr::from_ptr(error) }
+                .to_string_lossy()
+                .into_owned()
+        }
+    }
+
+    fn vm_from_al_loader() -> Result<JavaVM, String> {
+        unsafe {
+            let mut library = std::ptr::null_mut();
+            let mut symbol = dlsym(RTLD_DEFAULT, c"AL_LuaGetJNIEnv".as_ptr());
             if symbol.is_null() {
-                return None;
+                library = dlopen(c"liballoader.so".as_ptr(), RTLD_NOW | RTLD_NOLOAD);
+                if library.is_null() {
+                    return Err(format!(
+                        "AL_LuaGetJNIEnv is not exported and liballoader.so is not loaded ({})",
+                        dl_error()
+                    ));
+                }
+                symbol = dlsym(library, c"AL_LuaGetJNIEnv".as_ptr());
+            }
+            if symbol.is_null() {
+                let error = dl_error();
+                if !library.is_null() {
+                    dlclose(library);
+                }
+                return Err(format!("AL_LuaGetJNIEnv is not exported ({error})"));
             }
 
             let get_env: GetJniEnvFn = std::mem::transmute(symbol);
             let raw = get_env();
-            if raw.is_null() {
-                return None;
+            if !library.is_null() {
+                dlclose(library);
             }
-            let env = JNIEnv::from_raw(raw).ok()?;
-            env.get_java_vm().ok()
+            if raw.is_null() {
+                return Err("AL_LuaGetJNIEnv returned a null JNIEnv".to_owned());
+            }
+            let env = JNIEnv::from_raw(raw)
+                .map_err(|error| format!("AL_LuaGetJNIEnv returned an invalid JNIEnv ({error})"))?;
+            env.get_java_vm()
+                .map_err(|error| format!("get_java_vm failed ({error})"))
+        }
+    }
+
+    fn vm_from_nativehelper() -> Result<JavaVM, String> {
+        unsafe {
+            let mut library = std::ptr::null_mut();
+            let mut symbol = dlsym(RTLD_DEFAULT, c"JNI_GetCreatedJavaVMs".as_ptr());
+            if symbol.is_null() {
+                library = dlopen(c"libnativehelper.so".as_ptr(), RTLD_NOW | RTLD_NOLOAD);
+                if library.is_null() {
+                    library = dlopen(c"libnativehelper.so".as_ptr(), RTLD_NOW);
+                }
+                if library.is_null() {
+                    return Err(format!(
+                        "libnativehelper.so is not available ({})",
+                        dl_error()
+                    ));
+                }
+                symbol = dlsym(library, c"JNI_GetCreatedJavaVMs".as_ptr());
+            }
+            if symbol.is_null() {
+                let error = dl_error();
+                if !library.is_null() {
+                    dlclose(library);
+                }
+                return Err(format!("JNI_GetCreatedJavaVMs is not exported ({error})"));
+            }
+
+            let get_created: GetCreatedJavaVmsFn = std::mem::transmute(symbol);
+            let mut raw: *mut ::jni::sys::JavaVM = std::ptr::null_mut();
+            let mut count: i32 = 0;
+            let status = get_created(&mut raw, 1, &mut count);
+            if !library.is_null() {
+                dlclose(library);
+            }
+            if status != JNI_OK {
+                return Err(format!("JNI_GetCreatedJavaVMs returned {status}"));
+            }
+            if count < 1 || raw.is_null() {
+                return Err("JNI_GetCreatedJavaVMs found no VM".to_owned());
+            }
+            JavaVM::from_raw(raw)
+                .map_err(|error| format!("JNI_GetCreatedJavaVMs returned an invalid VM ({error})"))
         }
     }
 }
-
-#[cfg(target_os = "android")]
-use platform::{vm_from_al_loader, vm_from_multisa, vm_from_samp};
 
 /// Builds the text used by every JNI error path.
 pub fn format_exception(where_: &str, detail: Option<&str>) -> String {
