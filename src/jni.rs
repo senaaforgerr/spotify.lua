@@ -69,11 +69,20 @@ mod platform {
     static MISSING_REPORTED: OnceLock<()> = OnceLock::new();
 
     pub(super) fn resolve_vm() -> Option<JavaVM> {
-        let candidates: [(&str, VmResolver); 5] = [
+        let candidates: [(&str, VmResolver); 14] = [
             ("libSAMP.so:javaVM", vm_from_samp),
+            ("libsamp.so:alcGetJavaVM", vm_from_samp_getter),
             ("libGTASA.so:GetJavaVM", vm_from_gtasa),
             ("libMultiSA.so:g_VM", vm_from_multisa),
+            ("libAML.so:g_pJavaVM", vm_from_aml),
+            ("libImmEmulatorJ.so:g_JavaVM", vm_from_immersion),
+            ("libAML.so:AML::GetJavaVM", vm_from_aml_getter),
+            ("libGTASA.so:AND_GetJNI", vm_from_gtasa_env),
+            ("libAML.so:AML::GetJNIEnvironment", vm_from_aml_env),
+            ("libSCAnd.so:getJNIEnv", vm_from_scand_env),
             ("AL_LuaGetJNIEnv", vm_from_al_loader),
+            ("JNI_GetCreatedJavaVMs", vm_from_created_default),
+            ("libart.so:JNI_GetCreatedJavaVMs", vm_from_libart),
             (
                 "libnativehelper.so:JNI_GetCreatedJavaVMs",
                 vm_from_nativehelper,
@@ -151,6 +160,12 @@ mod platform {
         vm_from_any(&[c"libSAMP.so", c"libsamp.so"], c"javaVM")
     }
 
+    /// The newer SA-MP Mobile clients hide the `javaVM` global but export a
+    /// getter with the same value.
+    fn vm_from_samp_getter() -> Result<JavaVM, String> {
+        vm_from_getter(&[c"libsamp.so", c"libSAMP.so"], c"alcGetJavaVM")
+    }
+
     /// Uses the getter exported by the game library.
     ///
     /// `libGTASA.so` receives the `JavaVM*` in its own `JNI_OnLoad` and keeps
@@ -158,23 +173,7 @@ mod platform {
     /// loaded by the JVM for every process, so this path does not depend on
     /// the client library or on `libnativehelper` being initialized.
     fn vm_from_gtasa() -> Result<JavaVM, String> {
-        unsafe {
-            let library = loaded_library(c"libGTASA.so")?;
-            let symbol = dlsym(library, c"GetJavaVM".as_ptr());
-            if symbol.is_null() {
-                let error = dl_error();
-                dlclose(library);
-                return Err(format!("libGTASA.so: GetJavaVM is not exported ({error})"));
-            }
-
-            let get_vm: GetJavaVmFn = std::mem::transmute(symbol);
-            let raw = get_vm();
-            dlclose(library);
-            if raw.is_null() {
-                return Err("libGTASA.so: GetJavaVM returned null".to_owned());
-            }
-            JavaVM::from_raw(raw).map_err(|error| format!("libGTASA.so: invalid JavaVM ({error})"))
-        }
+        vm_from_getter(&[c"libGTASA.so"], c"GetJavaVM")
     }
 
     /// Finds the VM through the 64-bit SA-MP Mobile client.
@@ -184,6 +183,37 @@ mod platform {
     /// `JavaVM*` that its `JNI_OnLoad` stores.
     fn vm_from_multisa() -> Result<JavaVM, String> {
         vm_from_any(&[c"libMultiSA.so", c"libmultisa.so"], c"g_VM")
+    }
+
+    /// AML/MonetLoader receives the VM in its own `JNI_OnLoad` and exports
+    /// the pointer. This is the common loader on clients that do not expose a
+    /// game getter.
+    fn vm_from_aml() -> Result<JavaVM, String> {
+        vm_from_any(&[c"libAML.so", c"libaml.so"], c"g_pJavaVM")
+    }
+
+    /// The Immersion haptics library is loaded by many Rockstar games and
+    /// stores the VM in `g_JavaVM`.
+    fn vm_from_immersion() -> Result<JavaVM, String> {
+        vm_from_any(&[c"libImmEmulatorJ.so"], c"g_JavaVM")
+    }
+
+    fn vm_from_aml_getter() -> Result<JavaVM, String> {
+        vm_from_getter(&[c"libAML.so"], c"_ZN3AML9GetJavaVMEv")
+    }
+
+    /// `AND_GetJNI` returns the current thread's `JNIEnv`, which is enough to
+    /// ask for the VM even when the game's `JNI_OnLoad` global is empty.
+    fn vm_from_gtasa_env() -> Result<JavaVM, String> {
+        vm_from_env_getter(&[c"libGTASA.so"], c"_Z10AND_GetJNIv")
+    }
+
+    fn vm_from_aml_env() -> Result<JavaVM, String> {
+        vm_from_env_getter(&[c"libAML.so"], c"_ZN3AML17GetJNIEnvironmentEv")
+    }
+
+    fn vm_from_scand_env() -> Result<JavaVM, String> {
+        vm_from_env_getter(&[c"libSCAnd.so"], c"_Z9getJNIEnvv")
     }
 
     fn vm_from_any(library_names: &[&CStr], symbol_name: &CStr) -> Result<JavaVM, String> {
@@ -197,6 +227,121 @@ mod platform {
         Err(reasons.join("; "))
     }
 
+    fn vm_from_getter(library_names: &[&CStr], symbol_name: &CStr) -> Result<JavaVM, String> {
+        let mut reasons = Vec::new();
+        for library_name in library_names {
+            match unsafe { vm_from_getter_in_library(library_name, symbol_name) } {
+                Ok(vm) => return Ok(vm),
+                Err(reason) => reasons.push(reason),
+            }
+        }
+        Err(reasons.join("; "))
+    }
+
+    fn vm_from_env_getter(library_names: &[&CStr], symbol_name: &CStr) -> Result<JavaVM, String> {
+        let mut reasons = Vec::new();
+        for library_name in library_names {
+            match unsafe { vm_from_env_in_library(library_name, symbol_name) } {
+                Ok(vm) => return Ok(vm),
+                Err(reason) => reasons.push(reason),
+            }
+        }
+        Err(reasons.join("; "))
+    }
+
+    unsafe fn vm_from_getter_in_library(
+        library_name: &CStr,
+        symbol_name: &CStr,
+    ) -> Result<JavaVM, String> {
+        let library = loaded_library(library_name)?;
+        let result = vm_from_getter_symbol(library, library_name, symbol_name);
+        dlclose(library);
+        result
+    }
+
+    unsafe fn vm_from_getter_symbol(
+        library: *mut c_void,
+        library_name: &CStr,
+        symbol_name: &CStr,
+    ) -> Result<JavaVM, String> {
+        let symbol = dlsym(library, symbol_name.as_ptr());
+        if symbol.is_null() {
+            let error = dl_error();
+            return Err(format!(
+                "{}: {} is not exported ({error})",
+                library_name.to_string_lossy(),
+                symbol_name.to_string_lossy()
+            ));
+        }
+
+        let get_vm: GetJavaVmFn = std::mem::transmute(symbol);
+        let raw = get_vm();
+        if raw.is_null() {
+            return Err(format!(
+                "{}: {} returned null",
+                library_name.to_string_lossy(),
+                symbol_name.to_string_lossy()
+            ));
+        }
+        JavaVM::from_raw(raw).map_err(|error| {
+            format!(
+                "{}: {} returned an invalid JavaVM ({error})",
+                library_name.to_string_lossy(),
+                symbol_name.to_string_lossy()
+            )
+        })
+    }
+
+    unsafe fn vm_from_env_in_library(
+        library_name: &CStr,
+        symbol_name: &CStr,
+    ) -> Result<JavaVM, String> {
+        let library = loaded_library(library_name)?;
+        let result = vm_from_env_symbol(library, library_name, symbol_name);
+        dlclose(library);
+        result
+    }
+
+    unsafe fn vm_from_env_symbol(
+        library: *mut c_void,
+        library_name: &CStr,
+        symbol_name: &CStr,
+    ) -> Result<JavaVM, String> {
+        let symbol = dlsym(library, symbol_name.as_ptr());
+        if symbol.is_null() {
+            let error = dl_error();
+            return Err(format!(
+                "{}: {} is not exported ({error})",
+                library_name.to_string_lossy(),
+                symbol_name.to_string_lossy()
+            ));
+        }
+
+        let get_env: GetJniEnvFn = std::mem::transmute(symbol);
+        let raw = get_env();
+        if raw.is_null() {
+            return Err(format!(
+                "{}: {} returned a null JNIEnv",
+                library_name.to_string_lossy(),
+                symbol_name.to_string_lossy()
+            ));
+        }
+        let env = JNIEnv::from_raw(raw).map_err(|error| {
+            format!(
+                "{}: {} returned an invalid JNIEnv ({error})",
+                library_name.to_string_lossy(),
+                symbol_name.to_string_lossy()
+            )
+        })?;
+        env.get_java_vm().map_err(|error| {
+            format!(
+                "{}: {} could not get the JavaVM ({error})",
+                library_name.to_string_lossy(),
+                symbol_name.to_string_lossy()
+            )
+        })
+    }
+
     /// Returns a handle to an already-loaded library without loading a second
     /// copy.
     ///
@@ -208,7 +353,7 @@ mod platform {
         if library.is_null() {
             let error = dl_error();
             let mapped = mapped_path(library_name);
-            if let Some(path) = mapped.as_deref().filter(|path| !path.contains('!')) {
+            if let Some(path) = mapped.as_deref() {
                 if let Ok(path) = CString::new(path) {
                     library = dlopen(path.as_ptr(), RTLD_NOW | RTLD_NOLOAD);
                 }
@@ -284,83 +429,88 @@ mod platform {
     }
 
     fn vm_from_al_loader() -> Result<JavaVM, String> {
-        unsafe {
-            let mut library = std::ptr::null_mut();
-            let mut symbol = dlsym(RTLD_DEFAULT, c"AL_LuaGetJNIEnv".as_ptr());
-            if symbol.is_null() {
-                library = dlopen(c"liballoader.so".as_ptr(), RTLD_NOW | RTLD_NOLOAD);
-                if library.is_null() {
-                    return Err(format!(
-                        "AL_LuaGetJNIEnv is not exported and liballoader.so is not loaded ({})",
-                        dl_error()
-                    ));
-                }
-                symbol = dlsym(library, c"AL_LuaGetJNIEnv".as_ptr());
-            }
-            if symbol.is_null() {
-                let error = dl_error();
-                if !library.is_null() {
-                    dlclose(library);
-                }
-                return Err(format!("AL_LuaGetJNIEnv is not exported ({error})"));
-            }
-
-            let get_env: GetJniEnvFn = std::mem::transmute(symbol);
-            let raw = get_env();
-            if !library.is_null() {
-                dlclose(library);
-            }
-            if raw.is_null() {
-                return Err("AL_LuaGetJNIEnv returned a null JNIEnv".to_owned());
-            }
-            let env = JNIEnv::from_raw(raw)
-                .map_err(|error| format!("AL_LuaGetJNIEnv returned an invalid JNIEnv ({error})"))?;
-            env.get_java_vm()
-                .map_err(|error| format!("get_java_vm failed ({error})"))
+        let symbol_name = c"AL_LuaGetJNIEnv";
+        let mut reasons = Vec::new();
+        match unsafe { vm_from_env_symbol(RTLD_DEFAULT, c"RTLD_DEFAULT", symbol_name) } {
+            Ok(vm) => return Ok(vm),
+            Err(reason) => reasons.push(reason),
         }
+        for library_name in [
+            c"liballoader.so",
+            c"libmonetloader.so",
+            c"libAML.so",
+            c"libNezukoSA-MP.so",
+        ] {
+            match unsafe { vm_from_env_in_library(library_name, symbol_name) } {
+                Ok(vm) => return Ok(vm),
+                Err(reason) => reasons.push(reason),
+            }
+        }
+        Err(reasons.join("; "))
+    }
+
+    fn vm_from_created_default() -> Result<JavaVM, String> {
+        unsafe { vm_from_created_symbol(RTLD_DEFAULT, c"RTLD_DEFAULT", c"JNI_GetCreatedJavaVMs") }
+    }
+
+    fn vm_from_libart() -> Result<JavaVM, String> {
+        unsafe { vm_from_created_in_library(c"libart.so", c"JNI_GetCreatedJavaVMs") }
     }
 
     fn vm_from_nativehelper() -> Result<JavaVM, String> {
-        unsafe {
-            let mut library = std::ptr::null_mut();
-            let mut symbol = dlsym(RTLD_DEFAULT, c"JNI_GetCreatedJavaVMs".as_ptr());
-            if symbol.is_null() {
-                library = dlopen(c"libnativehelper.so".as_ptr(), RTLD_NOW | RTLD_NOLOAD);
-                if library.is_null() {
-                    library = dlopen(c"libnativehelper.so".as_ptr(), RTLD_NOW);
-                }
-                if library.is_null() {
-                    return Err(format!(
-                        "libnativehelper.so is not available ({})",
-                        dl_error()
-                    ));
-                }
-                symbol = dlsym(library, c"JNI_GetCreatedJavaVMs".as_ptr());
-            }
-            if symbol.is_null() {
-                let error = dl_error();
-                if !library.is_null() {
-                    dlclose(library);
-                }
-                return Err(format!("JNI_GetCreatedJavaVMs is not exported ({error})"));
-            }
+        unsafe { vm_from_created_in_library(c"libnativehelper.so", c"JNI_GetCreatedJavaVMs") }
+    }
 
-            let get_created: GetCreatedJavaVmsFn = std::mem::transmute(symbol);
-            let mut raw: *mut ::jni::sys::JavaVM = std::ptr::null_mut();
-            let mut count: i32 = 0;
-            let status = get_created(&mut raw, 1, &mut count);
-            if !library.is_null() {
-                dlclose(library);
-            }
-            if status != JNI_OK {
-                return Err(format!("JNI_GetCreatedJavaVMs returned {status}"));
-            }
-            if count < 1 || raw.is_null() {
-                return Err("JNI_GetCreatedJavaVMs found no VM".to_owned());
-            }
-            JavaVM::from_raw(raw)
-                .map_err(|error| format!("JNI_GetCreatedJavaVMs returned an invalid VM ({error})"))
+    unsafe fn vm_from_created_in_library(
+        library_name: &CStr,
+        symbol_name: &CStr,
+    ) -> Result<JavaVM, String> {
+        let library = loaded_library(library_name)?;
+        let result = vm_from_created_symbol(library, library_name, symbol_name);
+        dlclose(library);
+        result
+    }
+
+    unsafe fn vm_from_created_symbol(
+        library: *mut c_void,
+        library_name: &CStr,
+        symbol_name: &CStr,
+    ) -> Result<JavaVM, String> {
+        let symbol = dlsym(library, symbol_name.as_ptr());
+        if symbol.is_null() {
+            let error = dl_error();
+            return Err(format!(
+                "{}: {} is not exported ({error})",
+                library_name.to_string_lossy(),
+                symbol_name.to_string_lossy()
+            ));
         }
+
+        let get_created: GetCreatedJavaVmsFn = std::mem::transmute(symbol);
+        let mut raw: *mut ::jni::sys::JavaVM = std::ptr::null_mut();
+        let mut count: i32 = 0;
+        let status = get_created(&mut raw, 1, &mut count);
+        if status != JNI_OK {
+            return Err(format!(
+                "{}: {} returned {status}",
+                library_name.to_string_lossy(),
+                symbol_name.to_string_lossy()
+            ));
+        }
+        if count < 1 || raw.is_null() {
+            return Err(format!(
+                "{}: {} found no VM",
+                library_name.to_string_lossy(),
+                symbol_name.to_string_lossy()
+            ));
+        }
+        JavaVM::from_raw(raw).map_err(|error| {
+            format!(
+                "{}: {} returned an invalid JavaVM ({error})",
+                library_name.to_string_lossy(),
+                symbol_name.to_string_lossy()
+            )
+        })
     }
 }
 
